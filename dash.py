@@ -4,6 +4,8 @@ import json, os, random, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
+ROOMS = {}
+CHAT = []
 P = []  # giocatori, il primo e' l'host
 G = {"phase": "lobby", "log": []}
 
@@ -11,6 +13,13 @@ G = {"phase": "lobby", "log": []}
 def name(c):
     r, s = c
     return "Jolly" if r == 0 else {1: "A", 11: "J", 12: "Q", 13: "K"}.get(r, str(r)) + s
+
+
+def code(c):
+    r, x = c
+    if r == 0:
+        return "X1"
+    return {1: "A", 10: "0", 11: "J", 12: "Q", 13: "K"}.get(r, str(r)) + {"♠": "S", "♥": "H", "♦": "D", "♣": "C"}[x]
 
 
 def value(c):
@@ -37,15 +46,15 @@ def give(p):
         p["cards"].append([secrets.token_hex(4), c])
 
 
-def tell(p, t):
-    p["msg"] = [secrets.token_hex(3), t]
+def tell(p, t, cards=()):
+    p["msg"] = [secrets.token_hex(3), t, {u: code(c) for u, c in cards}]
 
 
 def start(jolly):
     deck = [(r, s) for r in range(1, 14) for s in "♠♥♦♣"] * 2 + [(0, "")] * jolly
     random.shuffle(deck)
     G.update(phase="peek", deck=deck, pile=[], turn=random.randrange(len(P)), drawn=None,
-             window=False, n=0, queue=[], dash=None, winners=[], log=[])
+             window=False, n=0, last=None, snapped=False, scores=[None] * len(P), votes=[], jolly=jolly, queue=[], dash=None, winners=[], log=[])
     for p in P:
         p.update(cards=[], seen=[], msg=None)
         for _ in range(4):
@@ -64,10 +73,20 @@ def penalty(p, c, why):
     log("PENALITÀ %s: %s (%s)" % (p["name"], why, name(c)))
 
 
-def finish():
-    scores = [sum(value(c) for _, c in p["cards"]) for p in P]
-    G["phase"] = "end"
-    G["winners"] = [i for i, s in enumerate(scores) if s == min(scores)]
+def declare(p, guesses):
+    """Carta indovinata: vale se stessa. Sbagliata: un punto in piu'."""
+    me = P.index(p)
+    pts = 0
+    for u, c in p["cards"]:
+        v = value(c)
+        ok = str(guesses.get(u)) == str(v)
+        pts += v if ok else v + 1
+    G["scores"][me] = pts
+    log("%s fa %d punti" % (p["name"], pts))
+    G["turn"] = (me + 1) % len(P)
+    if None not in G["scores"]:
+        G["phase"] = "end"
+        G["winners"] = [i for i, x in enumerate(G["scores"]) if x == min(G["scores"])]
 
 
 def find(uid):
@@ -80,29 +99,49 @@ def find(uid):
 
 def act(p, d):
     a, me, ph = d.get("a"), P.index(p), G["phase"]
-    if a == "reset" and me == 0 and ph in ("lobby", "end"):
+    if (a == "abort" and me == 0) or (a == "kick" and me == 0 and 0 < int(d.get("i", 0)) < len(P)):
+        if a == "kick":
+            P.pop(int(d["i"]))
+        G.clear()
+        G.update(phase="lobby", log=[])
+        for q in P:
+            q.update(cards=[], seen=[], msg=None)
+    elif a == "chat":
+        t = str(d.get("text", "")).strip()[:200]
+        if t:
+            CHAT.append([p["name"], t])
+            del CHAT[:-30]
+    elif a == "guess" and ph == "guess" and me == G["turn"]:
+        declare(p, d.get("g") or {})
+    elif a == "again" and ph == "end":
+        if me not in G["votes"]:
+            G["votes"].append(me)
+        if all(i in G["votes"] or q.get("bot") for i, q in enumerate(P)):
+            start(G["jolly"])
+    elif a == "reset" and me == 0 and ph in ("lobby", "end"):
+        CHAT.clear()
         P.clear()
         G.clear()
         G.update(phase="lobby", log=[])
     elif a == "bot" and me == 0 and ph == "lobby" and len(P) < 12:
         P.append({"tok": secrets.token_hex(8), "bot": True, "cards": [],
                   "name": "Bot %d" % (1 + sum(1 for q in P if q.get("bot")))})
-    elif a == "start" and me == 0 and ph in ("lobby", "end") and len(P) > 1:
+    elif a == "start" and me == 0 and ph == "lobby" and len(P) > 1:
         start(max(0, min(4, int(d.get("jolly", 4)))))
     elif a == "peek" and ph == "peek":
         o, i, c = find(d["c"])
         if o is p and d["c"] not in p["seen"] and len(p["seen"]) < 2:
             p["seen"].append(d["c"])
-            shown = ["carta %d: %s" % (n + 1, name(x)) for n, (u, x) in enumerate(p["cards"]) if u in p["seen"]]
-            tell(p, "Memorizza! " + ", ".join(shown))
+            tell(p, "Memorizza!", [(d["c"], c)])
             if all(len(q["seen"]) == 2 for q in P):
                 G["phase"] = "play"
     elif a == "draw" and ph == "play" and me == G["turn"] and not G["drawn"] and not G["queue"]:
         if G["dash"] == me:
-            return finish()
+            G["phase"] = "guess"
+            return
         G["window"] = False
         G["drawn"] = draw()
-    elif a == "dash" and ph == "play" and me == G["turn"] and G["drawn"] and G["dash"] is None:
+    elif a == "dash" and ph == "play" and me == G["last"] and G["window"] and G["dash"] is None:
         G["dash"] = me
         log("%s: DASH! Ultimo giro" % p["name"])
     elif a in ("throw", "replace") and me == G["turn"] and G["drawn"]:
@@ -113,26 +152,37 @@ def act(p, d):
                 return
             p["cards"][i] = [secrets.token_hex(4), out]
             out = c
-        G.update(drawn=None, window=True, n=G["n"] + 1, turn=(me + 1) % len(P))
+        G.update(drawn=None, window=True, last=me, snapped=False, n=G["n"] + 1, turn=(me + 1) % len(P))
         discard(p, out)
     elif a == "attack" and ph == "play" and G["pile"] and not (me == G["turn"] and G["drawn"]):
         o, i, c = find(d["c"])
-        if o is not p:
+        if me == G["last"] and o is not p:
             return
-        if not G["window"] or d.get("n") != G["n"]:
+        if not G["window"] or d.get("n") != G["n"] or G["snapped"]:
             penalty(p, c, "troppo tardi")
         elif value(c) != value(G["pile"][-1]):
             penalty(p, c, "carta sbagliata")
         else:
-            p["cards"].pop(i)
+            o["cards"].pop(i)
+            G["snapped"] = me != G["last"]
             discard(p, c)
+            if o is not p and p["cards"]:
+                G["queue"].insert(0, [me, "G", P.index(o)])
+            elif not o["cards"]:
+                give(o)
+    elif a == "give" and G["queue"] and G["queue"][0][:2] == [me, "G"]:
+        o, i, c = find(d["c"])
+        if o is p:
+            q = P[G["queue"].pop(0)[2]]
+            q["cards"].append(p["cards"].pop(i))
+            log("%s passa una carta a %s" % (p["name"], q["name"]))
             if not p["cards"]:
                 give(p)
-    elif a in ("see", "swap", "skip") and G["queue"] and G["queue"][0][0] == me:
+    elif a in ("see", "swap", "skip") and G["queue"] and G["queue"][0][0] == me and G["queue"][0][1] != "G":
         kind = G["queue"][0][1]
         if a == "see" and kind == "Q":
             o, i, c = find(d["c"])
-            tell(p, "Carta %d di %s: %s" % (i + 1, o["name"], name(c)))
+            tell(p, "Carta %d di %s" % (i + 1, o["name"]), [(d["c"], c)])
         elif a == "swap" and kind == "J":
             o, i, _ = find(d["c"])
             q, j, _ = find(d["c2"])
@@ -159,17 +209,22 @@ def bot_tick():
     ph = G["phase"]
     wait = time.time() - G.get("t", 0)
     for me, p in enumerate(P):
-        if not p.get("bot") or ph not in ("peek", "play"):
+        if not p.get("bot") or ph not in ("peek", "play", "guess"):
             continue
         d = None
         known = [(value(c), u, c) for u, c in p["cards"] if u in p["seen"]]
         unknown = [u for u, _ in p["cards"] if u not in p["seen"]]
         high = max(known) if known else None
-        if ph == "peek":
+        if ph == "guess":
+            if me == G["turn"] and wait > 3:
+                d = {"a": "guess", "g": {u: value(c) if u in p["seen"] else 6 for u, c in p["cards"]}}
+        elif ph == "peek":
             if len(p["seen"]) < 2:
                 d = {"a": "peek", "c": unknown[0]}
         elif G["queue"]:
-            if G["queue"][0][0] == me and wait > 2:
+            if G["queue"][0][:2] == [me, "G"] and wait > 2:
+                d = {"a": "give", "c": high[1] if high else unknown[0]}
+            elif G["queue"][0][0] == me and wait > 2:
                 others = [u for q in P if q is not p for u, _ in q["cards"]]
                 if G["queue"][0][1] == "Q" and unknown:
                     p["seen"].append(unknown[0])
@@ -179,18 +234,19 @@ def bot_tick():
                 else:
                     d = {"a": "skip"}
         else:
-            match = [k for k in known if G["window"] and value(k[2]) == value(G["pile"][-1])]
+            match = [k for k in known if G["window"] and not G["snapped"] and value(k[2]) == value(G["pile"][-1])]
             if match and wait > 1.5 and p.get("tried") != G["n"]:
                 if random.random() < 0.6:
                     d = {"a": "attack", "c": match[0][1], "n": G["n"]}
                 else:
                     p["tried"] = G["n"]
+            elif (me == G["last"] and G["window"] and G["dash"] is None and wait > 1.5
+                  and sum(k[0] for k in known) + 6 * len(unknown) <= 8):
+                d = {"a": "dash"}
             elif me == G["turn"] and not G["drawn"] and wait > 4:
                 d = {"a": "draw"}
             elif me == G["turn"] and G["drawn"] and wait > 1.5:
                 v = value(G["drawn"])
-                if G["dash"] is None and sum(k[0] for k in known) + 6 * len(unknown) <= 8:
-                    act(p, {"a": "dash"})
                 target = high[1] if high and high[0] > v else None
                 if not target and unknown and v <= 4:
                     target = unknown[0]
@@ -210,15 +266,18 @@ def bot_tick():
 
 def view(p):
     me, ph = P.index(p), G["phase"]
-    end = ph == "end"
+    sc = G.get("scores") if ph in ("guess", "end") else None
+    shown = lambda i: bool(sc) and sc[i] is not None
     v = {"phase": ph, "me": me, "log": G["log"], "msg": p.get("msg"),
          "players": [{"name": q["name"],
-                      "cards": [[u, name(c) if end else ""] for u, c in q.get("cards", [])],
-                      "score": sum(value(c) for _, c in q["cards"]) if end else None} for q in P]}
+                      "cards": [[u, code(c) if shown(i) else ""] for u, c in q.get("cards", [])],
+                      "score": sc[i] if shown(i) else None} for i, q in enumerate(P)],
+         "chat": CHAT}
     if ph != "lobby":
-        v.update(turn=G["turn"], n=G["n"], dash=G["dash"], winners=G["winners"],
-                 top=name(G["pile"][-1]) if G["pile"] else "-",
-                 drawn=name(G["drawn"]) if G["drawn"] and G["turn"] == me else None,
+        v.update(candash=G["window"] and G["last"] == me and G["dash"] is None, turn=G["turn"], n=G["n"], dash=G["dash"], winners=G["winners"], votes=len(G["votes"]), voted=me in G["votes"],
+                 humans=sum(1 for q in P if not q.get("bot")),
+                 top=code(G["pile"][-1]) if G["pile"] else None,
+                 drawn=code(G["drawn"]) if G["drawn"] and G["turn"] == me else None,
                  ability=G["queue"][0] if G["queue"] else None)
     return v
 
@@ -228,43 +287,81 @@ PAGE = r"""<!DOCTYPE html><meta charset="utf-8"><meta name="viewport" content="w
 body{margin:0;padding:12px;background:#10231c;color:#fff;font:16px system-ui,sans-serif}
 button,input,select{font:inherit;padding:10px 14px;border-radius:8px;border:0;margin:3px}
 button{background:#ffd23f;color:#111;font-weight:700}
-.card{width:58px;height:82px;background:#b3263e;color:#fff;border:3px solid #fff;padding:0}
-.face{background:#fff;color:#111}.sel{outline:4px solid #3df}
-.pl{border:2px solid #355;border-radius:10px;padding:8px;margin:8px 0}.turn{border-color:#ffd23f}
+.card{width:64px;height:90px;background:#fff;color:#111;padding:0;vertical-align:top;position:relative}
+.card img,.big img{width:100%;height:100%;display:block;border-radius:6px}
+.card span{position:absolute;bottom:2px;left:2px;background:#111;color:#fff;font-size:12px;padding:0 5px;border-radius:4px}
+.big{display:inline-block;width:100px;height:140px;margin:4px 14px;text-align:center;vertical-align:top}
+.table{position:sticky;top:0;z-index:2;background:#07140f;border:2px solid #ffd23f;border-radius:12px;text-align:center;padding:8px;margin:8px 0}
+.big.pile{width:120px;height:168px;font-weight:800;font-size:12px;color:#ffd23f;margin-bottom:20px}
+#cbtn{position:fixed;right:10px;bottom:10px;z-index:5}
+#chat{position:fixed;left:8px;right:8px;bottom:64px;max-width:420px;margin-left:auto;background:#07140f;border:2px solid #3df;border-radius:12px;padding:8px;z-index:5}
+#chat[hidden]{display:none}#msgs{height:180px;overflow-y:auto}#emo button{background:none;font-size:24px;padding:4px}#ct{width:60%}
+.win{background:#ffd23f;color:#111;border-radius:16px;padding:18px;text-align:center;margin:8px 0}.win h1{margin:4px}body{padding-bottom:70px!important}
+#banner{font-size:26px;font-weight:800;text-align:center;padding:14px;border-radius:12px;background:#345;margin:6px 0}
+#banner.me{background:#ffd23f;color:#111;animation:p 1s infinite}@keyframes p{50%{background:#ff8c1a}}
+.sel{outline:4px solid #3df}
+.pl{border:2px solid #355;border-radius:10px;padding:8px;margin:8px 0}.turn{border:5px solid #ffd23f;background:#2c4a36}
 #msg{color:#3df;font-size:20px;font-weight:700;min-height:26px}small{opacity:.7}
-</style><h2>DASH</h2><div id="msg"></div><div id="app"></div><script>
-let tok=localStorage.getItem("dash")||"",S,first=null,lastMsg="",old="",timer;
+</style><h2>DASH</h2><div id="msg"></div><div id="app"></div>
+<button id="cbtn">💬 Chat</button><div id="chat" hidden><div id="msgs"></div><div id="emo"></div><input id="ct" maxlength="200" placeholder="Scrivi..."><button id="cs">Invia</button></div><script>
+let room=location.hash.slice(1),tok=localStorage.getItem("dash"+room)||"",S,first=null,lastMsg="",old="",timer,rev={},rt;
+function pic(code,parent){const m=el("img","",parent);m.alt=code;m.src="https://deckofcardsapi.com/static/img/"+code+".png";m.onerror=()=>m.replaceWith(code)}
+function big(label,code,parent){const d=el("div",label,parent,null,"big");pic(code,d)}
 const $=i=>document.getElementById(i);
 function el(tag,text,parent,fn,cls){const e=document.createElement(tag);e.textContent=text||"";if(fn)e.onclick=fn;if(cls)e.className=cls;parent.appendChild(e);return e}
 function flash(t){$("msg").textContent=t;clearTimeout(timer);timer=setTimeout(()=>$("msg").textContent="",6000)}
-async function send(d){try{const r=await(await fetch("/api",{method:"POST",body:JSON.stringify({...d,tok})})).json();
- if(r.tok){tok=r.tok;localStorage.setItem("dash",tok)}
+async function send(d){try{const r=await(await fetch("/api",{method:"POST",body:JSON.stringify({room,...d,tok})})).json();
+ if(r.tok){tok=r.tok;room=r.room;localStorage.setItem("dash"+room,tok);history.replaceState(null,"","#"+room)}
  if(r.error)flash(r.error);
  if(r.state){S=r.state;render()}else if(r.join){S=null;join()}}catch(e){flash("Connessione persa...")}}
-function join(){if($("nm"))return;old="";const a=$("app");a.textContent="";const i=el("input","",a);i.id="nm";i.placeholder="Il tuo nome";el("button","Entra",a,()=>send({a:"join",name:i.value}))}
+function join(){if($("nm"))return;old="";const a=$("app");a.textContent="";const i=el("input","",a);i.id="nm";i.placeholder="Il tuo nome";
+ el("button","Crea stanza",a,()=>send({a:"create",name:i.value}));el("p","oppure entra con un codice:",a);
+ const c=el("input","",a);c.placeholder="Codice";c.value=room;c.maxLength=4;el("button","Entra",a,()=>send({a:"join",name:i.value,room:c.value.toUpperCase()}))}
 function tap(pi,uid){const q=S.ability,mine=pi===S.me;
  if(S.phase==="peek"){if(mine)send({a:"peek",c:uid})}
- else if(q&&q[0]===S.me){if(q[1]==="Q")send({a:"see",c:uid});else if(!first){first=uid;old="";render()}else{send({a:"swap",c:first,c2:uid});first=null}}
- else if(mine&&S.drawn)send({a:"replace",c:uid});
- else if(mine&&S.n)send({a:"attack",c:uid,n:S.n})}
+ else if(S.phase!=="play")return;
+ else if(q&&q[0]===S.me){if(q[1]==="Q")send({a:"see",c:uid});else if(q[1]==="G"){if(mine)send({a:"give",c:uid})}else if(!first){first=uid;old="";render()}else{send({a:"swap",c:first,c2:uid});first=null}}
+ else if(S.drawn){if(mine)send({a:"replace",c:uid})}
+ else if(S.n)send({a:"attack",c:uid,n:S.n})}
 function render(){
- if(S.msg&&S.msg[0]!==lastMsg){lastMsg=S.msg[0];flash(S.msg[1])}
- const key=JSON.stringify([S,first]);if(key===old)return;old=key;
+ if(S.msg&&S.msg[0]!==lastMsg){lastMsg=S.msg[0];flash(S.msg[1]);rev=S.msg[2]||{};clearTimeout(rt);rt=setTimeout(()=>{rev={};old="";render()},6000)}
+ chat();const key=JSON.stringify([{...S,chat:0},first,rev]);if(key===old)return;old=key;
  const a=$("app"),host=S.me===0;const sel=$("jo")?$("jo").value:"4";a.textContent="";
  const startBtn=()=>{el("span"," Jolly: ",a);const s=el("select","",a);s.id="jo";[4,3,2,1,0].forEach(n=>el("option",n,s));s.value=sel;el("button","Inizia partita",a,()=>send({a:"start",jolly:s.value}))};
- if(S.phase==="lobby"){el("p","In attesa: "+S.players.map(p=>p.name).join(", "),a);if(host){startBtn();el("button","Aggiungi bot",a,()=>send({a:"bot"}));el("button","Svuota tavolo",a,()=>send({a:"reset"}))}return}
+ const kick=(i,d)=>el("button","✕ Caccia",d,()=>{if(S.phase==="lobby"||confirm("La partita in corso verrà annullata. Continuare?"))send({a:"kick",i})});
+ el("p","Stanza "+S.room,a);
+ if(S.phase==="lobby"){el("button","Copia link invito",a,()=>navigator.clipboard.writeText(location.href).then(()=>flash("Link copiato")));
+  S.players.forEach((p,i)=>{const d=el("div",p.name+" ",a,null,"pl");if(host&&i)kick(i,d)});
+  if(host){startBtn();el("button","Aggiungi bot",a,()=>send({a:"bot"}))}else el("p","In attesa che l'host avvii...",a);return}
+ if(host&&S.phase!=="end")el("button","Annulla partita",a,()=>{if(confirm("Annullare la partita?"))send({a:"abort"})});
  const mine=S.turn===S.me,q=S.ability;
- if(S.phase==="peek")el("p","Tocca 2 delle tue carte per guardarle.",a);
- else if(S.phase==="play"){
-  el("p","Scarti: "+S.top+" · Turno di "+S.players[S.turn].name+(S.dash!==null?" · DASH!":""),a);
-  if(q){el("p",q[0]===S.me?(q[1]==="Q"?"Q: tocca una carta da guardare":"J: tocca due carte di giocatori diversi"):S.players[q[0]].name+" usa "+q[1],a);if(q[0]===S.me)el("button","Salta abilità",a,()=>{first=null;send({a:"skip"})})}
-  else if(mine&&!S.drawn)el("button",S.dash===S.me?"Scopri le carte":"Pesca",a,()=>send({a:"draw"}));
-  if(S.drawn){el("p","Hai pescato "+S.drawn+". Scartala o tocca la carta da sostituire.",a);el("button","Scarta",a,()=>send({a:"throw"}));if(S.dash===null)el("button","DASH!",a,()=>send({a:"dash"}))}
- }else{el("h3","Vince: "+S.winners.map(i=>S.players[i].name).join(" e "),a);if(host){if(S.winners.length>1)el("button","Spareggio Marceca",a,()=>send({a:"marceca"}));startBtn();el("button","Nuovo tavolo",a,()=>send({a:"reset"}))}}
- S.players.map((p,i)=>i).sort((x,y)=>(y===S.me)-(x===S.me)).forEach(i=>{const p=S.players[i],d=el("div","",a,null,"pl"+(S.turn===i?" turn":""));
-  el("div",p.name+(i===S.me?" (tu)":"")+(p.score===null?"":": "+p.score+" punti"),d);
-  p.cards.forEach((c,n)=>el("button",c[1]||n+1,d,()=>tap(i,c[0]),"card"+(c[1]?" face":"")+(first===c[0]?" sel":"")))});
+ if(S.phase==="end"){const w=el("div","",a,null,"win");el("h1",S.winners.includes(S.me)?(S.winners.length>1?"🏆 HAI PAREGGIATO IN TESTA!":"🏆 HAI VINTO!"):"🏆 HA VINTO "+S.winners.map(i=>S.players[i].name).join(" e ")+"!",w);
+  S.players.map((p,i)=>i).sort((x,y)=>S.players[x].score-S.players[y].score).forEach(i=>el("div",(S.winners.includes(i)?"👑 ":"")+S.players[i].name+": "+S.players[i].score+" punti",w));
+  el("button",(S.voted?"In attesa degli altri":"Rigioca")+" ("+S.votes+"/"+S.humans+")",a,()=>send({a:"again"}));
+  if(host){if(S.winners.length>1)el("button","Spareggio Marceca",a,()=>send({a:"marceca"}));el("button","Torna in sala",a,()=>send({a:"abort"}))}}
+ else if(S.phase==="guess"){const b=el("div",mine?"DICHIARA LE TUE CARTE":S.players[S.turn].name+" sta dichiarando",a);b.id="banner";
+  if(mine){b.className="me";el("p","Per ogni posizione scegli quanto vale (carte coperte):",a);
+   S.players[S.me].cards.forEach((c,n)=>{el("span"," "+(n+1)+": ",a);const s=el("select","",a);el("option","?",s);for(let v=-1;v<=13;v++)el("option",v,s);s.value=gs[c[0]]??"?";s.onchange=()=>gs[c[0]]=s.value});
+   el("p","-1 Jolly · 0 K rosso · 11 J · 12 Q · 13 K nero",a);el("button","Conferma",a,()=>{if(S.players[S.me].cards.some(c=>!(c[0] in gs)||gs[c[0]]==="?"))flash("Scegli un valore per ogni carta");else send({a:"guess",g:gs})})}}
+ else{const b=el("div",S.phase==="peek"?"Tocca 2 delle tue carte per guardarle":mine?"TOCCA A TE!":"Turno di "+S.players[S.turn].name,a);b.id="banner";if(mine&&S.phase==="play")b.className="me";
+  if(S.dash!==null)el("p","DASH chiamato da "+S.players[S.dash].name+": ultimo giro",a)}
+ if(S.phase==="play"){
+  const t2=el("div","",a,null,"table");const sc=el("div","ULTIMA SCARTATA",t2,null,"big pile");if(S.top)pic(S.top,sc);else el("p","nessuna",sc);if(S.drawn)big("Hai pescato",S.drawn,t2);
+  if(q){const t={Q:"tocca una carta da guardare",J:"tocca due carte di giocatori diversi",G:"tocca una TUA carta da passare a "+(S.players[q[2]]||{}).name};el("p",q[0]===S.me?t[q[1]]:S.players[q[0]].name+" sta usando "+(q[1]==="G"?"l'attacco":q[1]),a);if(q[0]===S.me&&q[1]!=="G")el("button","Salta abilità",a,()=>{first=null;send({a:"skip"})})}
+  else if(mine&&!S.drawn){el("button",S.dash===S.me?"Scopri le carte":"Pesca",a,()=>send({a:"draw"}));}
+  if(S.candash)el("button","DASH! (chiudo il mio turno)",a,()=>send({a:"dash"}));
+  if(S.drawn){el("p","Per SCAMBIARE tocca una tua carta, oppure:",a);el("button","Scarta la pescata",a,()=>send({a:"throw"}))}}
+ S.players.map((p,i)=>i).sort((x,y)=>(y===S.me)-(x===S.me)).forEach(i=>{const p=S.players[i],turn=S.phase==="play"&&S.turn===i,d=el("div","",a,null,"pl"+(turn?" turn":""));
+  el("div",(turn?"▶ ":"")+p.name+(i===S.me?" (tu)":"")+(p.score===null?"":": "+p.score+" punti"),d);if(host&&i)kick(i,d);
+  p.cards.forEach((c,n)=>{const k=el("button","",d,()=>tap(i,c[0]),"card"+(first===c[0]?" sel":""));pic(c[1]||rev[c[0]]||"back",k);el("span",n+1,k)})});
  S.log.slice().reverse().forEach(t=>el("div",t,el("small","",a)))}
+let gs={},seen=0,ck="";
+function chat(){const k=JSON.stringify(S.chat);const open=!$("chat").hidden;if(k!==ck){ck=k;const m=$("msgs");m.textContent="";S.chat.forEach(x=>el("div",x[0]+": "+x[1],m));m.scrollTop=m.scrollHeight;if(!open&&S.chat.length)$("cbtn").textContent="💬 Chat ●"}}
+function say(t){if(t.trim())send({a:"chat",text:t})}
+$("cbtn").onclick=()=>{$("chat").hidden=!$("chat").hidden;$("cbtn").textContent="💬 Chat";$("msgs").scrollTop=9999};
+["😂","😎","😱","😡","👏","🔥","🤡","🃏"].forEach(e=>el("button",e,$("emo"),()=>say(e)));
+$("cs").onclick=()=>{say($("ct").value);$("ct").value=""};
+$("ct").onkeydown=e=>{if(e.key==="Enter")$("cs").onclick()};
 async function poll(){await send({a:"state"});setTimeout(poll,700)}
 poll();
 </script>"""
@@ -283,31 +380,51 @@ class H(BaseHTTPRequestHandler):
         self.reply(PAGE.encode(), "text/html")
 
     def do_POST(self):
+        global P, G, CHAT
         out = {}
         try:
-            d = json.loads(self.rfile.read(min(int(self.headers["Content-Length"]), 2000)))
+            d = json.loads(self.rfile.read(min(int(self.headers["Content-Length"]), 4000)))
             with LOCK:
-                p = next((q for q in P if q["tok"] == d.get("tok")), None)
-                if not p and d.get("a") == "join":
+                code_ = str(d.get("room", "")).upper()[:4]
+                new = None
+                if d.get("a") in ("create", "join"):
                     n = str(d.get("name", "")).strip()[:16]
-                    if G["phase"] != "lobby" or len(P) >= 12 or not n:
-                        raise ValueError("Non puoi entrare: partita iniziata, piena o nome vuoto")
-                    p = {"tok": secrets.token_hex(8), "name": n, "cards": []}
-                    P.append(p)
-                    out["tok"] = p["tok"]
-                if not p:
+                    if not n:
+                        raise ValueError("Scrivi il tuo nome")
+                    new = {"tok": secrets.token_hex(8), "name": n, "cards": []}
+                if d.get("a") == "create":
+                    for k in [k for k, r in ROOMS.items() if time.time() - r["used"] > 7200]:
+                        del ROOMS[k]
+                    if len(ROOMS) >= 50:
+                        raise ValueError("Troppe stanze aperte, riprova piu' tardi")
+                    code_ = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(4))
+                    ROOMS[code_] = {"P": [], "G": {"phase": "lobby", "log": []}, "CHAT": [], "used": time.time()}
+                room = ROOMS.get(code_)
+                if not room:
+                    if d.get("a") == "join":
+                        raise ValueError("Stanza inesistente")
                     out["join"] = True
                 else:
-                    try:
-                        act(p, d)
-                        if d.get("a") != "state":
-                            G["t"] = time.time()
-                        elif p in P:
-                            bot_tick()
-                    except ValueError as e:
-                        out["error"] = str(e)
+                    room["used"] = time.time()
+                    P, G, CHAT = room["P"], room["G"], room["CHAT"]
+                    p = next((q for q in P if q["tok"] == d.get("tok")), None)
+                    if not p and new:
+                        if G["phase"] != "lobby" or len(P) >= 12:
+                            raise ValueError("Partita gia' iniziata o stanza piena")
+                        p = new
+                        P.append(p)
+                        out.update(tok=p["tok"], room=code_)
+                    if p:
+                        try:
+                            act(p, d)
+                            if d.get("a") not in ("state", "chat"):
+                                G["t"] = time.time()
+                            elif p in P:
+                                bot_tick()
+                        except ValueError as e:
+                            out["error"] = str(e)
                     if p in P:
-                        out["state"] = view(p)
+                        out["state"] = dict(view(p), room=code_)
                     else:
                         out["join"] = True
         except Exception as e:
