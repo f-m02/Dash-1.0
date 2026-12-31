@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """DASH multiplayer. Avvio: python3 dash.py"""
-import json, os, random, secrets, threading, time
+import itertools, json, os, random, secrets, threading, time
+SEQ = itertools.count(1)
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LOCK = threading.Lock()
@@ -29,8 +30,9 @@ def value(c):
     return 0 if r == 13 and s in "♥♦" else r
 
 
-def log(t):
-    G["log"] = (G["log"] + [t])[-8:]
+def log(t, hi=()):
+    G["log"] = (G["log"] + [t])[-12:]
+    G["ev"] = (G.get("ev", []) + [[next(SEQ), t, list(hi)]])[-8:]
 
 
 def draw():
@@ -50,11 +52,11 @@ def tell(p, t, cards=()):
     p["msg"] = [secrets.token_hex(3), t, {u: code(c) for u, c in cards}]
 
 
-def start(jolly):
+def start(jolly, mode="fiore"):
     deck = [(r, s) for r in range(1, 14) for s in "♠♥♦♣"] * 2 + [(0, "")] * jolly
     random.shuffle(deck)
     G.update(phase="peek", deck=deck, pile=[], turn=random.randrange(len(P)), drawn=None,
-             window=False, n=0, last=None, snapped=False, scores=[None] * len(P), votes=[], jolly=jolly, queue=[], dash=None, winners=[], log=[])
+             window=False, n=0, last=None, snapped=False, scores=[None] * len(P), votes=[], jolly=jolly, mode="trad" if mode == "trad" else "fiore", ev=[], queue=[], dash=None, winners=[], log=[])
     for p in P:
         p.update(cards=[], seen=[], msg=None)
         for _ in range(4):
@@ -99,7 +101,16 @@ def find(uid):
 
 def act(p, d):
     a, me, ph = d.get("a"), P.index(p), G["phase"]
-    if (a == "abort" and me == 0) or (a == "kick" and me == 0 and 0 < int(d.get("i", 0)) < len(P)):
+    if a == "leave":
+        P.remove(p)
+        P.sort(key=lambda q: bool(q.get("bot")))
+        if G["phase"] != "lobby":
+            log("%s ha lasciato la stanza" % p["name"])
+            G.clear()
+            G.update(phase="lobby", log=[])
+            for q in P:
+                q.update(cards=[], seen=[], msg=None)
+    elif (a == "abort" and me == 0) or (a == "kick" and me == 0 and 0 < int(d.get("i", 0)) < len(P)):
         if a == "kick":
             P.pop(int(d["i"]))
         G.clear()
@@ -117,7 +128,7 @@ def act(p, d):
         if me not in G["votes"]:
             G["votes"].append(me)
         if all(i in G["votes"] or q.get("bot") for i, q in enumerate(P)):
-            start(G["jolly"])
+            start(G["jolly"], G["mode"])
     elif a == "reset" and me == 0 and ph in ("lobby", "end"):
         CHAT.clear()
         P.clear()
@@ -127,17 +138,23 @@ def act(p, d):
         P.append({"tok": secrets.token_hex(8), "bot": True, "cards": [],
                   "name": "Bot %d" % (1 + sum(1 for q in P if q.get("bot")))})
     elif a == "start" and me == 0 and ph == "lobby" and len(P) > 1:
-        start(max(0, min(4, int(d.get("jolly", 4)))))
+        start(max(0, min(4, int(d.get("jolly", 4)))), d.get("mode"))
     elif a == "peek" and ph == "peek":
         o, i, c = find(d["c"])
         if o is p and d["c"] not in p["seen"] and len(p["seen"]) < 2:
             p["seen"].append(d["c"])
-            tell(p, "Memorizza!", [(d["c"], c)])
+            p["cards"].sort(key=lambda x: x[0] not in p["seen"])
+            tell(p, "Memorizza!", [x for x in p["cards"] if x[0] in p["seen"]])
             if all(len(q["seen"]) == 2 for q in P):
                 G["phase"] = "play"
     elif a == "draw" and ph == "play" and me == G["turn"] and not G["drawn"] and not G["queue"]:
         if G["dash"] == me:
-            G["phase"] = "guess"
+            if G["mode"] == "trad":
+                G["scores"] = [sum(value(c) for _, c in q["cards"]) for q in P]
+                G["winners"] = [i for i, x in enumerate(G["scores"]) if x == min(G["scores"])]
+                G["phase"] = "end"
+            else:
+                G["phase"] = "guess"
             return
         G["window"] = False
         G["drawn"] = draw()
@@ -151,6 +168,7 @@ def act(p, d):
             if o is not p:
                 return
             p["cards"][i] = [secrets.token_hex(4), out]
+            log("⇄ %s scambia una sua carta con la pescata" % p["name"], [p["cards"][i][0]])
             out = c
         G.update(drawn=None, window=True, last=me, snapped=False, n=G["n"] + 1, turn=(me + 1) % len(P))
         discard(p, out)
@@ -175,21 +193,22 @@ def act(p, d):
         if o is p:
             q = P[G["queue"].pop(0)[2]]
             q["cards"].append(p["cards"].pop(i))
-            log("%s passa una carta a %s" % (p["name"], q["name"]))
+            log("⇄ %s passa una carta a %s" % (p["name"], q["name"]), [q["cards"][-1][0]])
             if not p["cards"]:
                 give(p)
     elif a in ("see", "swap", "skip") and G["queue"] and G["queue"][0][0] == me and G["queue"][0][1] != "G":
         kind = G["queue"][0][1]
         if a == "see" and kind == "Q":
             o, i, c = find(d["c"])
-            tell(p, "Carta %d di %s" % (i + 1, o["name"]), [(d["c"], c)])
+            tell(p, "Carta di %s" % o["name"], [(d["c"], c)])
+            log("👁 %s guarda una carta di %s" % (p["name"], o["name"]), [d["c"]])
         elif a == "swap" and kind == "J":
             o, i, _ = find(d["c"])
             q, j, _ = find(d["c2"])
             if o is q:
                 raise ValueError("Scegli due giocatori diversi")
             o["cards"][i], q["cards"][j] = q["cards"][j], o["cards"][i]
-            log("%s scambia: %s #%d ↔ %s #%d" % (p["name"], o["name"], i + 1, q["name"], j + 1))
+            log("⇄ CARTE SCAMBIATE tra %s e %s" % (o["name"], q["name"]), [d["c"], d["c2"]])
         elif a != "skip":
             return
         G["queue"].pop(0)
@@ -274,7 +293,7 @@ def view(p):
                       "score": sc[i] if shown(i) else None} for i, q in enumerate(P)],
          "chat": CHAT}
     if ph != "lobby":
-        v.update(candash=G["window"] and G["last"] == me and G["dash"] is None, turn=G["turn"], n=G["n"], dash=G["dash"], winners=G["winners"], votes=len(G["votes"]), voted=me in G["votes"],
+        v.update(candash=G["window"] and G["last"] == me and G["dash"] is None, turn=G["turn"], n=G["n"], dash=G["dash"], winners=G["winners"], ev=G.get("ev", []), mode=G["mode"], votes=len(G["votes"]), voted=me in G["votes"],
                  humans=sum(1 for q in P if not q.get("bot")),
                  top=code(G["pile"][-1]) if G["pile"] else None,
                  drawn=code(G["drawn"]) if G["drawn"] and G["turn"] == me else None,
@@ -302,7 +321,28 @@ button{background:#ffd23f;color:#111;font-weight:700}
 .sel{outline:4px solid #3df}
 .pl{border:2px solid #355;border-radius:10px;padding:8px;margin:8px 0}.turn{border:5px solid #ffd23f;background:#2c4a36}
 #msg{color:#3df;font-size:20px;font-weight:700;min-height:26px}small{opacity:.7}
-</style><h2>DASH</h2><div id="msg"></div><div id="app"></div>
+body{background:radial-gradient(ellipse at top,#1f7a55,#0b3325 55%,#04140f) fixed;min-height:100vh;font-family:"Trebuchet MS",system-ui,sans-serif}
+h2{font:italic 900 48px Georgia,serif;text-align:center;letter-spacing:10px;margin:4px;color:#ffd96a;text-shadow:0 3px 0 #8a5a00,0 0 24px #ffb30088}
+button{background:linear-gradient(#ffe27a,#f2a900);box-shadow:0 4px 0 #8a5a00}button:active{transform:translateY(3px);box-shadow:none}
+input,select{background:#f4f0e0;color:#111}#banner{border:2px solid #ffd96a;letter-spacing:2px;text-transform:uppercase}
+.pl{background:#0006;border:2px solid #ffffff22;border-radius:18px;text-align:center;box-shadow:0 6px 18px #0008}.pl>div:first-child{font:700 19px Georgia,serif;color:#ffd96a;margin-bottom:6px}
+.turn{border:4px solid #ffd23f;box-shadow:0 0 24px #ffd23f99}
+.grid{display:grid;grid-template-columns:72px 72px;gap:10px;justify-content:center}
+.card{margin:0;width:72px;height:100px;border-radius:7px;background:none;box-shadow:0 4px 10px #000a;border:0}
+.slot{width:72px;height:100px;border:2px dashed #fff3;border-radius:7px}
+.hl{animation:hl .6s 7 alternate;outline:5px solid #3df}@keyframes hl{to{transform:scale(1.16) rotate(3deg);outline-color:#ff3d8b}}
+.cell select{width:72px;margin:4px 0;padding:4px}
+#toast{position:fixed;top:30%;left:8px;right:8px;z-index:9;pointer-events:none;text-align:center}
+#toast div{display:inline-block;background:#04140ff2;border:3px solid #ffd23f;border-radius:14px;padding:12px 20px;margin:4px;font-size:22px;font-weight:800;animation:pop .35s}
+@keyframes pop{from{transform:scale(.4);opacity:0}}
+.hist{background:#0006;border-radius:12px;padding:10px;font-size:14px;line-height:1.7;margin-top:12px}
+#cbtn.new::after{content:"";position:absolute;top:-6px;right:-4px;width:18px;height:18px;border-radius:50%;background:#ff1f1f;border:2px solid #fff}
+#snd{position:fixed;left:10px;bottom:10px;z-index:5}
+body.t1{background:radial-gradient(ellipse at top,#4b1d8f,#160a33 55%,#05020f) fixed}body.t2{background:radial-gradient(ellipse at top,#9c2438,#3d0a15 55%,#120205) fixed}body.t3{background:radial-gradient(ellipse at top,#176b9c,#08263d 55%,#020b14) fixed}
+.t1 img[alt=back]{filter:hue-rotate(260deg)}.t2 img[alt=back]{filter:hue-rotate(340deg) saturate(1.5)}.t3 img[alt=back]{filter:hue-rotate(200deg)}
+#thm{position:fixed;left:70px;bottom:10px;z-index:5}
+.conf{position:fixed;top:-20px;z-index:8;pointer-events:none;font-size:24px;animation:fall 3s linear forwards}@keyframes fall{to{transform:translateY(105vh) rotate(720deg)}}
+</style><h2>DASH</h2><div id="msg"></div><div id="toast"></div><button id="snd">🔊</button><button id="thm">🎨</button><div id="app"></div>
 <button id="cbtn">💬 Chat</button><div id="chat" hidden><div id="msgs"></div><div id="emo"></div><input id="ct" maxlength="200" placeholder="Scrivi..."><button id="cs">Invia</button></div><script>
 let room=location.hash.slice(1),tok=localStorage.getItem("dash"+room)||"",S,first=null,lastMsg="",old="",timer,rev={},rt;
 function pic(code,parent){const m=el("img","",parent);m.alt=code;m.src="https://deckofcardsapi.com/static/img/"+code+".png";m.onerror=()=>m.replaceWith(code)}
@@ -313,10 +353,14 @@ function flash(t){$("msg").textContent=t;clearTimeout(timer);timer=setTimeout(()
 async function send(d){try{const r=await(await fetch("/api",{method:"POST",body:JSON.stringify({room,...d,tok})})).json();
  if(r.tok){tok=r.tok;room=r.room;localStorage.setItem("dash"+room,tok);history.replaceState(null,"","#"+room)}
  if(r.error)flash(r.error);
+ if(r.rooms)rooms(r.rooms);
  if(r.state){S=r.state;render()}else if(r.join){S=null;join()}}catch(e){flash("Connessione persa...")}}
+function leave(){if(!confirm("Uscire dalla stanza? Se la partita è in corso verrà annullata."))return;send({a:"leave"}).then(()=>{localStorage.removeItem("dash"+room);history.replaceState(null,"",location.pathname);location.reload()})}
+function rooms(list){const b=$("rooms");if(!b)return;b.textContent="";if(!list.length)el("p","Nessuna stanza pubblica in attesa.",b);list.forEach(r=>el("button","Entra da "+r[1]+" ("+r[2]+"/12) · "+r[0],b,()=>send({a:"join",name:$("nm").value,room:r[0]})))}
+setInterval(()=>{if($("rooms"))send({a:"list"})},4000);
 function join(){if($("nm"))return;old="";const a=$("app");a.textContent="";const i=el("input","",a);i.id="nm";i.placeholder="Il tuo nome";
- el("button","Crea stanza",a,()=>send({a:"create",name:i.value}));el("p","oppure entra con un codice:",a);
- const c=el("input","",a);c.placeholder="Codice";c.value=room;c.maxLength=4;el("button","Entra",a,()=>send({a:"join",name:i.value,room:c.value.toUpperCase()}))}
+ const pv=el("input","",el("label"," Stanza privata ",a));pv.type="checkbox";el("button","Crea stanza",a,()=>send({a:"create",name:i.value,private:pv.checked}));el("p","oppure entra con un codice:",a);
+ const c=el("input","",a);c.placeholder="Codice";c.value=room;c.maxLength=4;el("button","Entra",a,()=>send({a:"join",name:i.value,room:c.value.toUpperCase()}));el("h3","Stanze aperte",a);el("div","",a).id="rooms";send({a:"list"})}
 function tap(pi,uid){const q=S.ability,mine=pi===S.me;
  if(S.phase==="peek"){if(mine)send({a:"peek",c:uid})}
  else if(S.phase!=="play")return;
@@ -325,11 +369,12 @@ function tap(pi,uid){const q=S.ability,mine=pi===S.me;
  else if(S.n)send({a:"attack",c:uid,n:S.n})}
 function render(){
  if(S.msg&&S.msg[0]!==lastMsg){lastMsg=S.msg[0];flash(S.msg[1]);rev=S.msg[2]||{};clearTimeout(rt);rt=setTimeout(()=>{rev={};old="";render()},6000)}
- chat();const key=JSON.stringify([{...S,chat:0},first,rev]);if(key===old)return;old=key;
+ chat();events();fx();const key=JSON.stringify([{...S,chat:0},first,rev,hl]);if(key===old)return;old=key;
  const a=$("app"),host=S.me===0;const sel=$("jo")?$("jo").value:"4";a.textContent="";
- const startBtn=()=>{el("span"," Jolly: ",a);const s=el("select","",a);s.id="jo";[4,3,2,1,0].forEach(n=>el("option",n,s));s.value=sel;el("button","Inizia partita",a,()=>send({a:"start",jolly:s.value}))};
+ const startBtn=()=>{el("span"," Jolly: ",a);const s=el("select","",a);s.id="jo";[4,3,2,1,0].forEach(n=>el("option",n,s));s.value=sel;el("span"," Regole: ",a);const r=el("select","",a);[["trad","Tradizionale"],["fiore","Fiore (dichiari le carte)"]].forEach(x=>el("option",x[1],r).value=x[0]);r.value=md;r.onchange=()=>md=r.value;el("button","Inizia partita",a,()=>send({a:"start",jolly:s.value,mode:md}))};
  const kick=(i,d)=>el("button","✕ Caccia",d,()=>{if(S.phase==="lobby"||confirm("La partita in corso verrà annullata. Continuare?"))send({a:"kick",i})});
- el("p","Stanza "+S.room,a);
+ el("button","← Esci dalla stanza",a,leave);
+ el("p","Stanza "+S.room+(S.mode?" · Regole "+(S.mode==="trad"?"tradizionali":"Fiore"):""),a);
  if(S.phase==="lobby"){el("button","Copia link invito",a,()=>navigator.clipboard.writeText(location.href).then(()=>flash("Link copiato")));
   S.players.forEach((p,i)=>{const d=el("div",p.name+" ",a,null,"pl");if(host&&i)kick(i,d)});
   if(host){startBtn();el("button","Aggiungi bot",a,()=>send({a:"bot"}))}else el("p","In attesa che l'host avvii...",a);return}
@@ -341,7 +386,6 @@ function render(){
   if(host){if(S.winners.length>1)el("button","Spareggio Marceca",a,()=>send({a:"marceca"}));el("button","Torna in sala",a,()=>send({a:"abort"}))}}
  else if(S.phase==="guess"){const b=el("div",mine?"DICHIARA LE TUE CARTE":S.players[S.turn].name+" sta dichiarando",a);b.id="banner";
   if(mine){b.className="me";el("p","Per ogni posizione scegli quanto vale (carte coperte):",a);
-   S.players[S.me].cards.forEach((c,n)=>{el("span"," "+(n+1)+": ",a);const s=el("select","",a);el("option","?",s);for(let v=-1;v<=13;v++)el("option",v,s);s.value=gs[c[0]]??"?";s.onchange=()=>gs[c[0]]=s.value});
    el("p","-1 Jolly · 0 K rosso · 11 J · 12 Q · 13 K nero",a);el("button","Conferma",a,()=>{if(S.players[S.me].cards.some(c=>!(c[0] in gs)||gs[c[0]]==="?"))flash("Scegli un valore per ogni carta");else send({a:"guess",g:gs})})}}
  else{const b=el("div",S.phase==="peek"?"Tocca 2 delle tue carte per guardarle":mine?"TOCCA A TE!":"Turno di "+S.players[S.turn].name,a);b.id="banner";if(mine&&S.phase==="play")b.className="me";
   if(S.dash!==null)el("p","DASH chiamato da "+S.players[S.dash].name+": ultimo giro",a)}
@@ -353,18 +397,44 @@ function render(){
   if(S.drawn){el("p","Per SCAMBIARE tocca una tua carta, oppure:",a);el("button","Scarta la pescata",a,()=>send({a:"throw"}))}}
  S.players.map((p,i)=>i).sort((x,y)=>(y===S.me)-(x===S.me)).forEach(i=>{const p=S.players[i],turn=S.phase==="play"&&S.turn===i,d=el("div","",a,null,"pl"+(turn?" turn":""));
   el("div",(turn?"▶ ":"")+p.name+(i===S.me?" (tu)":"")+(p.score===null?"":": "+p.score+" punti"),d);if(host&&i)kick(i,d);
-  p.cards.forEach((c,n)=>{const k=el("button","",d,()=>tap(i,c[0]),"card"+(first===c[0]?" sel":""));pic(c[1]||rev[c[0]]||"back",k);el("span",n+1,k)})});
- S.log.slice().reverse().forEach(t=>el("div",t,el("small","",a)))}
-let gs={},seen=0,ck="";
-function chat(){const k=JSON.stringify(S.chat);const open=!$("chat").hidden;if(k!==ck){ck=k;const m=$("msgs");m.textContent="";S.chat.forEach(x=>el("div",x[0]+": "+x[1],m));m.scrollTop=m.scrollHeight;if(!open&&S.chat.length)$("cbtn").textContent="💬 Chat ●"}}
+  const g=el("div","",d,null,"grid"),m=Object.fromEntries(p.cards.map(c=>[c[0],c]));
+  let sl=S.phase==="peek"?[]:(slots[i+p.name]||[]).map(u=>m[u]?u:null);
+  p.cards.forEach(c=>{if(!sl.includes(c[0])){const f=sl.indexOf(null);if(f<0)sl.push(c[0]);else sl[f]=c[0]}});
+  while(sl.length>4&&sl[sl.length-1]===null)sl.pop();slots[i+p.name]=sl;
+  for(let n=0;n<Math.max(4,sl.length);n++){const u=sl[n],cell=el("div","",g,null,"cell");if(!u){el("div","",cell,null,"slot");continue}
+   const k=el("button","",cell,()=>tap(i,u),"card"+(first===u?" sel":"")+(hl[u]?" hl":""));pic(m[u][1]||rev[u]||"back",k);
+   if(S.phase==="guess"&&i===S.me&&S.turn===S.me){const s=el("select","",cell);el("option","?",s);for(let v=-1;v<=13;v++)el("option",v,s);s.value=gs[u]??"?";s.onchange=()=>gs[u]=s.value}}});
+ const h=el("div","📜 Cronologia",a,null,"hist");S.log.slice().reverse().forEach(t=>el("div",t,h))}
+let gs={},seen=0,ck="",md="fiore",slots={},hl={},lastEv=null,ac=null,mute=false;
+function tone(f,len,at,type){if(!ac||mute)return;const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime+at;o.type=type||"triangle";o.frequency.value=f;g.gain.setValueAtTime(.2,t);g.gain.exponentialRampToValueAtTime(.001,t+len);o.connect(g);g.connect(ac.destination);o.start(t);o.stop(t+len)}
+function sound(t){if(t.includes("DASH"))[523,659,784,1047].forEach((f,i)=>tone(f,.4,i*.13,"square"));else if(t.includes("PENALIT"))tone(110,.6,0,"sawtooth");else if(t.includes("⇄")){tone(440,.15,0);tone(880,.2,.15)}else if(t.includes("scarta")){tone(300,.08,0,"square");tone(180,.12,.06)}else tone(660,.15,0)}
+document.addEventListener("click",()=>{if(!ac)ac=new(window.AudioContext||window.webkitAudioContext)();ac.resume()});
+let theme=+localStorage.getItem("dtheme")||0;document.body.className="t"+theme;
+$("thm").onclick=()=>{theme=(theme+1)%4;document.body.className="t"+theme;localStorage.setItem("dtheme",theme)};
+let wasMine=false,wasEnd=false;
+function fx(){const mine=S.phase==="play"&&S.turn===S.me,end=S.phase==="end";
+ if(mine&&!wasMine){tone(784,.12,0);tone(1047,.25,.12);if(navigator.vibrate)navigator.vibrate(150)}
+ if(end&&!wasEnd){const won=S.winners.includes(S.me);(won?[523,659,784,1047,1319]:[392,330,262]).forEach((f,i)=>tone(f,.35,i*.15));
+  if(won)for(let i=0;i<60;i++){const c=el("div",["🎉","✨","🃏","👑"][i%4],document.body,null,"conf");c.style.left=Math.random()*96+"vw";c.style.animationDelay=Math.random()*1.5+"s";setTimeout(()=>c.remove(),5000)}}
+ wasMine=mine;wasEnd=end}
+$("snd").onclick=()=>{mute=!mute;$("snd").textContent=mute?"🔇":"🔊"};
+function events(){const ev=S.ev||[];if(lastEv===null){lastEv=ev.length?ev[ev.length-1][0]:0;return}
+ ev.filter(e=>e[0]>lastEv).forEach(e=>{lastEv=e[0];sound(e[1]);const d=el("div",e[1],el("p","",$("toast")));setTimeout(()=>d.parentNode.remove(),3200);
+  e[2].forEach(u=>{hl[u]=true;setTimeout(()=>{delete hl[u];old="";render()},4200)})})}
+function chat(){const k=JSON.stringify(S.chat);const open=!$("chat").hidden;if(k!==ck){ck=k;const m=$("msgs");m.textContent="";S.chat.forEach(x=>el("div",x[0]+": "+x[1],m));m.scrollTop=m.scrollHeight;if(!open&&S.chat.length){$("cbtn").className="new";tone(1200,.1,0,"sine")}}}
 function say(t){if(t.trim())send({a:"chat",text:t})}
-$("cbtn").onclick=()=>{$("chat").hidden=!$("chat").hidden;$("cbtn").textContent="💬 Chat";$("msgs").scrollTop=9999};
+$("cbtn").onclick=()=>{$("chat").hidden=!$("chat").hidden;$("cbtn").className="";$("msgs").scrollTop=9999};
 ["😂","😎","😱","😡","👏","🔥","🤡","🃏"].forEach(e=>el("button",e,$("emo"),()=>say(e)));
 $("cs").onclick=()=>{say($("ct").value);$("ct").value=""};
 $("ct").onkeydown=e=>{if(e.key==="Enter")$("cs").onclick()};
 async function poll(){await send({a:"state"});setTimeout(poll,700)}
 poll();
 </script>"""
+
+
+def room_empty(k):
+    """Vera se nella stanza non c'e' piu' nessuna persona."""
+    return k in ROOMS and all(q.get("bot") for q in ROOMS[k]["P"])
 
 
 class H(BaseHTTPRequestHandler):
@@ -387,6 +457,10 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 code_ = str(d.get("room", "")).upper()[:4]
                 new = None
+                if d.get("a") == "list":
+                    out["rooms"] = [[k, r["P"][0]["name"], len(r["P"])] for k, r in ROOMS.items()
+                                    if r["P"] and not r["private"] and r["G"]["phase"] == "lobby"
+                                    and len(r["P"]) < 12 and time.time() - r["used"] < 60][:20]
                 if d.get("a") in ("create", "join"):
                     n = str(d.get("name", "")).strip()[:16]
                     if not n:
@@ -398,9 +472,12 @@ class H(BaseHTTPRequestHandler):
                     if len(ROOMS) >= 50:
                         raise ValueError("Troppe stanze aperte, riprova piu' tardi")
                     code_ = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ") for _ in range(4))
-                    ROOMS[code_] = {"P": [], "G": {"phase": "lobby", "log": []}, "CHAT": [], "used": time.time()}
+                    ROOMS[code_] = {"P": [], "G": {"phase": "lobby", "log": []}, "CHAT": [], "used": time.time(),
+                                    "private": bool(d.get("private"))}
                 room = ROOMS.get(code_)
-                if not room:
+                if d.get("a") == "list":
+                    pass
+                elif not room:
                     if d.get("a") == "join":
                         raise ValueError("Stanza inesistente")
                     out["join"] = True
@@ -410,7 +487,7 @@ class H(BaseHTTPRequestHandler):
                     p = next((q for q in P if q["tok"] == d.get("tok")), None)
                     if not p and new:
                         if G["phase"] != "lobby" or len(P) >= 12:
-                            raise ValueError("Partita gia' iniziata o stanza piena")
+                            raise ValueError("Quella partita e' gia' iniziata o piena: premi Crea stanza per farne una tua")
                         p = new
                         P.append(p)
                         out.update(tok=p["tok"], room=code_)
@@ -427,6 +504,8 @@ class H(BaseHTTPRequestHandler):
                         out["state"] = dict(view(p), room=code_)
                     else:
                         out["join"] = True
+                if d.get("a") == "leave" and room_empty(code_):
+                    del ROOMS[code_]
         except Exception as e:
             out["error"] = str(e)
         self.reply(json.dumps(out).encode())
