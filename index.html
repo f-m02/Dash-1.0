@@ -77,6 +77,8 @@ button.dash:not(.card){background:linear-gradient(#ff5a6a,#a80d27);color:#fff;fo
 input,select{border:1px solid #d9a84e88!important;border-radius:12px!important;background:#06170f!important;color:#f7ecc8!important;padding:11px 14px}
 .home{display:flex;flex-direction:column;align-items:stretch;gap:8px;max-width:360px;margin:12px auto;padding:22px;border-radius:22px;background:#06170fd9;border:1px solid #d9a84e88;box-shadow:0 30px 60px #000c,inset 0 1px 0 #fff2;text-align:center}
 .conf{width:9px;height:15px;border-radius:2px}#toast div{font-family:Cinzel,Georgia,serif;font-size:19px}
+#app button:not(.card):not(.spot),#app select{position:relative;z-index:3}
+.felt{margin-bottom:28px}
 </style><h2>DASH</h2><div id="msg"></div><div id="toast"></div><button id="snd"></button><button id="thm"></button><div id="app"></div>
 <button id="cbtn"></button><div id="chat" hidden><div id="msgs"></div><div id="emo"></div><input id="ct" maxlength="200" placeholder="Scrivi..."><button id="cs">Invia</button></div><script>
 let room=location.hash.slice(1),tok=localStorage.getItem("dash"+room)||"",S,first=null,lastMsg="",old="",timer,rev={},rt;
@@ -102,7 +104,8 @@ function art(code){if(cache[code])return cache[code];
    const crown={J:"M72 104Q76 72 100 70Q124 72 128 104Z",Q:"M70 104L66 74L84 90L100 64L116 90L134 74L130 104Z",K:"M68 104V68L84 86L92 62H108L116 86L132 68V104Z"}[r];
    g+='<path d="'+crown+'" fill="url(#o)" stroke="#5c3a05" stroke-width="2"/><circle cx="100" cy="94" r="6" fill="#27c4a8"/>'+T(100,168,66,"url(#o)",r)+'<g transform="translate(100 206)"><circle r="23" fill="#fffaf0" stroke="url(#o)" stroke-width="4"/></g>'+suit(100,206,30)}}
  return cache[code]='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 280" width="200" height="280">'+g+'</svg>'}
-function pic(code,parent){const m=el("img","",parent);m.alt=code;m.src="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(art(code))}
+function pic(code,parent){const m=el("img","",parent);m.alt=code;const own="data:image/svg+xml;charset=utf-8,"+encodeURIComponent(art(code));
+ if(/^[JQK]/.test(code)){m.onerror=()=>{m.onerror=null;m.src=own};m.src="https://deckofcardsapi.com/static/img/"+code+".png"}else m.src=own}
 function big(label,code,parent){const d=el("div",label,parent,null,"big");pic(code,d)}
 const $=i=>document.getElementById(i);
 const svg=p=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+p+'</svg>';
